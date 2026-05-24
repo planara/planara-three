@@ -49,6 +49,8 @@ export class CameraAxesGizmo {
   private animStart = 0;
   private animActive = false;
 
+  private visible = true;
+
   public constructor(
     renderer: WebGLRenderer,
     mainCamera: Camera,
@@ -91,7 +93,9 @@ export class CameraAxesGizmo {
   /**
    * Рисует гизмо в правом нижнем углу.
    */
-  render(viewportWidth: number, viewportHeight: number) {
+  public render(viewportWidth: number, viewportHeight: number) {
+    if (!this.visible) return;
+
     this.viewportWidth = viewportWidth;
     this.viewportHeight = viewportHeight;
 
@@ -128,7 +132,16 @@ export class CameraAxesGizmo {
     renderer.setScissorTest(false);
   }
 
+  public setVisible(visible: boolean): void {
+    this.visible = visible;
+  }
+
+  public isVisible(): boolean {
+    return this.visible;
+  }
+
   private onPointerDown(event: PointerEvent) {
+    if (!this.visible) return;
     if (!this.viewportWidth || !this.viewportHeight) return;
 
     const canvas = this.renderer.domElement;
@@ -245,7 +258,7 @@ export class CameraAxesGizmo {
     }
   }
 
-  dispose() {
+  public dispose() {
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDownBound);
   }
 
