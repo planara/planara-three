@@ -1,0 +1,22 @@
+{
+  "mainEntryPointFilePath": "<projectFolder>/.temp/types/index.d.ts",
+
+  "apiReport": {
+    "enabled": false
+  },
+
+  "docModel": {
+    "enabled": false
+  },
+
+  "tsdocMetadata": {
+    "enabled": false
+  },
+
+  "dtsRollup": {
+    "enabled": true,
+    "untrimmedFilePath": "<projectFolder>/.temp/untrimmed.d.ts",
+    "publicTrimmedFilePath": "<projectFolder>/dist/index.d.ts",
+    "omitTrimmingComments": true
+  }
+}

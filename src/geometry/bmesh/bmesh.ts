@@ -3,243 +3,416 @@ import { BMVert } from './bm-vert';
 import { BMEdge } from './bm-edge';
 import { BMFace } from './bm-face';
 import { BMLoop } from './bm-loop';
+
+// Helpers
+import { links } from './links';
+import { validateTopology } from './validation';
+
 // Types
 import { type BMElement, BMElementKind, type BMPosition, type BMUV } from '@/types/bmesh';
 
 /**
- * Полигональная сетка из вершин, рёбер и граней.
+ * Хранилище редактируемой полигональной топологии.
  *
  * @remarks
- * Экземпляр владеет вершинами, рёбрами и гранями. Углы доступны через
- * {@link BMFace.loops} в порядке обхода грани и через {@link BMEdge.loops}
- * в порядке обхода использований ребра. Принадлежность элемента определяется
- * по зарегистрированному объекту. Разные меши могут выдавать одинаковые `ID`.
+ * Управляет жизненным циклом геометрических элементов,
+ * их идентификаторами и топологическими связями.
  *
- * Каждой неупорядоченной паре вершин соответствует не более одного ребра.
- * Грани с общей стороной используют одно ребро, а для каждого вхождения
- * ребра в контур создаётся отдельный угол {@link BMLoop}.
+ * Основными элементами структуры являются:
  *
- * @example
- * Две грани используют общее ребро в противоположных направлениях.
+ * - {@link BMVert} — геометрическая вершина.
+ * - {@link BMEdge} — ребро между двумя вершинами.
+ * - {@link BMFace} — полигональная грань.
+ * - {@link BMLoop} — угол полигональной грани.
  *
+ * Для представления связей используются три разновидности
+ * двусвязных кольцевых списков.
+ *
+ * 1. **Disk cycle** объединяет рёбра одной вершины.
+ * 2. **Loop cycle** определяет контур одной грани.
+ * 3. **Radial cycle** объединяет использования одного ребра.
+ *
+ * Поддерживаются изолированные вершины, свободные рёбра,
+ * грани с произвольным количеством углов и рёбра,
+ * используемые более чем двумя гранями.
+ *
+ * Каждый экземпляр BMesh имеет независимое пространство
+ * идентификаторов и собственные хранилища элементов.
+ *
+ * @example Создание двух граней с общим ребром
  * ```ts
  * const mesh = new BMesh();
+ *
  * const a = mesh.addVertex([0, 0, 0]);
  * const b = mesh.addVertex([1, 0, 0]);
  * const c = mesh.addVertex([0, 1, 0]);
  * const d = mesh.addVertex([1, 1, 0]);
  *
  * const first = mesh.addFace([a, b, c]);
- * mesh.addFace([b, d, c]);
+ * const second = mesh.addFace([b, d, c]);
+ *
  * const shared = mesh.addEdge(b, c);
+ *
+ * console.log(shared.faces.length); // 2
+ *
  * mesh.removeFace(first);
- * // shared.faces содержит вторую грань.
+ *
+ * console.log(shared.faces.length); // 1
+ *
  * mesh.validate();
  * ```
+ *
+ * @see {@link BMesh.addVertex}
+ * @see {@link BMesh.addEdge}
+ * @see {@link BMesh.addFace}
+ * @see {@link BMesh.validate}
  *
  * @public
  */
 export class BMesh {
   /**
-   * Следующий `ID` для вершины, ребра, грани или угла.
-   * Все четыре вида элементов используют один счётчик в пределах экземпляра.
+   * Следующий свободный идентификатор элемента.
+   *
+   * Вершины, рёбра, грани и углы используют общий счётчик.
+   * Удаление элемента не возвращает его ID в оборот.
    */
-  private _nextId = 1;
-
-  /** Все вершины этой топологии по их `ID` */
-  private readonly _vertices = new Map<number, BMVert>();
-
-  /** Все рёбра этой топологии по их `ID` */
-  private readonly _edges = new Map<number, BMEdge>();
-
-  /** Все грани этой топологии по их `ID` */
-  private readonly _faces = new Map<number, BMFace>();
+  #nextId = 1;
 
   /**
-   * Индекс для поиска ребра по двум концам.
+   * Основное хранилище зарегистрированных вершин.
    *
-   * @remarks
-   * Ключ составляется из `ID` вершин в порядке возрастания.
-   *
-   * Это позволяет соседним граням использовать одно общее ребро.
-   *
-   * Map хранит ссылки на те же {@link BMEdge}, что и {@link this._edges|_edges}.
-   * Дополнительные экземпляры рёбер здесь не создаются.
-   *
-   * Метод {@link BMesh.addEdge|addEdge()} использует его для повторного доступа к общему ребру.
+   * Ключом является идентификатор вершины.
    */
-  private readonly _edgesByVertices = new Map<string, BMEdge>();
+  readonly #vertices = new Map<number, BMVert>();
 
   /**
-   * Все вершины топологии.
+   * Основное хранилище зарегистрированных рёбер.
    *
-   * @returns Новый массив со ссылками на существующие объекты.
-   * Для поиска по `ID` используется {@link BMesh.getVertex|getVertex()}.
+   * Содержит также свободные рёбра,
+   * не используемые полигональными гранями.
+   */
+  readonly #edges = new Map<number, BMEdge>();
+
+  /**
+   * Основное хранилище зарегистрированных граней.
+   *
+   * Углы доступны через контуры соответствующих граней
+   * и radial cycles используемых рёбер.
+   */
+  readonly #faces = new Map<number, BMFace>();
+
+  /**
+   * Дополнительный индекс рёбер по идентификаторам их концов.
+   *
+   * Для пар (a, b) и (b, a) формируется одинаковый ключ.
+   *
+   * Позволяет находить существующее ребро при создании
+   * соседней грани без полного обхода коллекции рёбер.
+   */
+  readonly #edgesByVertices = new Map<string, BMEdge>();
+
+  /**
+   * Все зарегистрированные вершины топологии.
    *
    * @remarks
-   * Индекс в этом массиве не является идентификатором вершины.
+   * Каждый вызов создаёт новый массив ссылок
+   * на существующие экземпляры {@link BMVert}.
+   *
+   * Изменение состава полученного массива не влияет
+   * на внутреннее хранилище топологии.
+   *
+   * В результат включаются также изолированные вершины.
+   *
+   * @returns Массив зарегистрированных вершин.
+   *
+   * @see {@link BMesh.getVertex}
+   * @see {@link BMesh.addVertex}
    */
   public get vertices(): readonly BMVert[] {
-    return [...this._vertices.values()];
+    return [...this.#vertices.values()];
   }
 
   /**
-   * Рёбра, зарегистрированные на момент чтения, включая рёбра без граней.
+   * Все зарегистрированные рёбра топологии.
    *
-   * @returns Новый массив ссылок на существующие рёбра.
+   * @remarks
+   * Возвращает новый массив ссылок на {@link BMEdge},
+   * включая свободные рёбра без связанных граней.
+   *
+   * Каждое ребро присутствует в коллекции один раз
+   * независимо от количества его использований в гранях.
+   *
+   * @returns Массив зарегистрированных рёбер.
+   *
+   * @see {@link BMesh.getEdge}
+   * @see {@link BMesh.addEdge}
    */
   public get edges(): readonly BMEdge[] {
-    return [...this._edges.values()];
+    return [...this.#edges.values()];
   }
 
   /**
-   * Грани, зарегистрированные на момент чтения.
+   * Все зарегистрированные полигональные грани.
    *
-   * @returns Новый массив ссылок на существующие грани.
+   * @remarks
+   * Каждая грань сохраняется в исходном полигональном виде
+   * независимо от количества вершин её контура.
+   *
+   * Удалённые грани в результат не включаются.
+   *
+   * @returns Новый массив ссылок на грани.
+   *
+   * @see {@link BMesh.getFace}
+   * @see {@link BMesh.addFace}
+   * @see {@link BMesh.removeFace}
    */
   public get faces(): readonly BMFace[] {
-    return [...this._faces.values()];
+    return [...this.#faces.values()];
   }
 
   /**
-   * Ищет вершину в текущем {@link BMesh}.
+   * Возвращает вершину по её идентификатору.
    *
    * @param id - Идентификатор вершины.
    *
-   * @returns Зарегистрированная вершина или `undefined`.
+   * @returns Зарегистрированная вершина либо `undefined`,
+   * если соответствующая запись отсутствует.
+   *
+   * @see {@link BMVert.id}
    */
   public getVertex(id: number): BMVert | undefined {
-    return this._vertices.get(id);
+    return this.#vertices.get(id);
   }
 
   /**
-   * Ищет ребро в текущем {@link BMesh}.
+   * Возвращает ребро по его идентификатору.
    *
    * @param id - Идентификатор ребра.
    *
-   * @returns Зарегистрированное ребро или `undefined`.
+   * @returns Зарегистрированное ребро либо `undefined`,
+   * если соответствующая запись отсутствует.
+   *
+   * @see {@link BMEdge.id}
    */
   public getEdge(id: number): BMEdge | undefined {
-    return this._edges.get(id);
+    return this.#edges.get(id);
   }
 
   /**
-   * Ищет грань в текущем {@link BMesh}.
+   * Возвращает грань по её идентификатору.
    *
    * @param id - Идентификатор грани.
    *
-   * @returns Зарегистрированная грань или `undefined`, в том числе после её удаления.
+   * @returns Зарегистрированная грань либо `undefined`,
+   * если грань отсутствует или была удалена.
+   *
+   * @see {@link BMFace.id}
    */
   public getFace(id: number): BMFace | undefined {
-    return this._faces.get(id);
+    return this.#faces.get(id);
   }
 
   /**
-   * Создаёт и регистрирует изолированную вершину.
+   * Создаёт новую геометрическую вершину.
    *
    * @remarks
-   * Каждый вызов выдаёт отдельный объект, даже если вершина с такими
-   * координатами уже существует. Исходный кортеж копируется.
+   * Вершина регистрируется в текущей топологии
+   * и получает уникальный идентификатор.
+   *
+   * Первоначально вершина изолирована.
+   * Её свойство {@link BMVert.edge|edge} равно `null`.
+   *
+   * Совпадение координат с существующей вершиной
+   * не препятствует созданию нового экземпляра.
    *
    * @param position - Три локальные координаты вершины.
    *
-   * @returns Новая вершина с пустым кольцом рёбер.
+   * @returns Зарегистрированная геометрическая вершина.
    *
-   * @throws {@link Error}, если длина кортежа отличается от трёх или координата не конечна.
+   * @throws {@link Error} при некорректном количестве координат
+   * или наличии не конечных чисел.
+   *
+   * @example
+   * ```ts
+   * const vertex = mesh.addVertex([1, 2, 3]);
+   *
+   * console.log(vertex.edges.length); // 0
+   * ```
+   *
+   * @see {@link BMVert.position}
+   * @see {@link BMesh.addEdge}
    */
-  public addVertex(position: BMPosition): BMVert {
-    // В координатах нельзя хранить NaN и Infinity:
-    // дальнейшие геометрические вычисления с ними не корректны
+  public addVertex(position: Readonly<BMPosition>): BMVert {
+    // Сохраняем снимок входных данных до выделения ID.
+    // Разреженные массивы будут содержать явные undefined.
+    position = Array.from(position) as BMPosition;
+
     if (position.length !== 3 || !position.every(Number.isFinite))
       throw new Error('Vertex position must contain three finite numbers.');
 
-    const vertex = new BMVert(this._nextId++, position);
-    this._vertices.set(vertex.id, vertex);
+    // Идентификатор выделяем после успешной проверки.
+    const vertex = new BMVert(this.#nextId++, position);
+
+    this.#vertices.set(vertex.id, vertex);
 
     return vertex;
   }
 
   /**
-   * Возвращает общее ребро двух вершин, при необходимости создавая его.
+   * Создаёт ребро между двумя зарегистрированными вершинами.
    *
    * @remarks
-   * Вызовы с парами `(a, b)` и `(b, a)` возвращают один объект.
-   * Новое ребро включается в два независимых кольца, по одному для каждого
-   * конца. Эти кольца доступны через {@link BMEdge.disk|disk}.
+   * Между одной парой вершин допускается одно ребро.
+   *
+   * При повторном вызове с той же парой вершин возвращается
+   * уже зарегистрированный экземпляр, включая обратный
+   * порядок передачи концов.
+   *
+   * Новое ребро подключается к disk cycles обеих вершин.
+   * До использования в контуре грани оно остаётся свободным.
    *
    * @param a - Первый конец ребра.
    * @param b - Второй конец ребра.
    *
-   * @returns Зарегистрированное ребро между переданными вершинами.
+   * @returns Созданное или ранее зарегистрированное ребро.
    *
-   * @throws {@link Error}, если вершина отсутствует в текущем {@link BMesh} или оба конца — один объект.
+   * @throws {@link Error}, если одна из вершин принадлежит
+   * другой топологии или отсутствует в хранилище.
+   *
+   * @throws {@link Error}, если обе ссылки ведут к одной вершине.
+   *
+   * @example Повторное получение существующего ребра
+   * ```ts
+   * const first = mesh.addEdge(a, b);
+   * const second = mesh.addEdge(b, a);
+   *
+   * console.log(first === second); // true
+   * ```
+   *
+   * @see {@link BMEdge.disk}
+   * @see {@link BMVert.edges}
    */
   public addEdge(a: BMVert, b: BMVert): BMEdge {
-    // Оба конца должны принадлежать именно этой топологии
-    this._requireVertex(a);
-    this._requireVertex(b);
+    // Проверяем принадлежность обоих концов
+    // текущему экземпляру топологии.
+    this.#requireVertex(a);
+    this.#requireVertex(b);
 
-    // Ребро должно состоять из двух разных вершин
     if (a === b) throw new Error('An edge must connect two different vertices.');
 
-    // Для AB и BA получится одинаковый ключ
-    const key = this._getEdgeKey(a, b);
-    const existing = this._edgesByVertices.get(key);
+    // Порядок концов не влияет на ключ поиска.
+    const key = this.#getEdgeKey(a, b);
 
-    // Если ребро уже зарегистрировано в топологии,
-    // то возвращается уже ранее созданное, а новое не добавляется
+    const existing = this.#edgesByVertices.get(key);
+
+    // Соседние грани должны использовать один экземпляр ребра.
     if (existing) return existing;
 
-    const edge = new BMEdge(this._nextId++, a, b);
+    const edge = new BMEdge(this.#nextId++, a, b);
 
-    // Одно ребро должно появиться в двух независимых кольцах:
-    // - среди рёбер вершины a
-    // - среди рёбер вершины b
-    this._appendDiskEdge(a, edge);
-    this._appendDiskEdge(b, edge);
+    // Каждое ребро участвует в двух независимых кольцах.
+    this.#appendDiskEdge(a, edge);
+    this.#appendDiskEdge(b, edge);
 
-    // Сохраняем ребро в основной коллекции и поисковом индексе
-    this._edges.set(edge.id, edge);
-    this._edgesByVertices.set(key, edge);
+    // Регистрируем один экземпляр в обоих индексах.
+    this.#edges.set(edge.id, edge);
+    this.#edgesByVertices.set(key, edge);
 
     return edge;
   }
 
   /**
-   * Создаёт грань по упорядоченному контуру вершин.
+   * Создаёт полигональную грань по упорядоченным вершинам.
    *
    * @remarks
-   * Последняя вершина соединяется с первой автоматически.
-   * Порядок входных вершин задаёт направление обхода через {@link BMLoop.next}.
-   * Для каждого угла создаётся свой {@link BMLoop}, в том числе при общем ребре с другой гранью.
-   * Проверка касается структуры входа. Плоскостность, самопересечения и площадь полигона здесь не вычисляются.
+   * Порядок вершин определяет последовательность обхода
+   * и ориентацию создаваемой грани.
    *
-   * @param vertices - Как минимум три разные вершины этого меша в порядке обхода.
-   * @param uvs - По одной паре `UV` на угол в порядке вершин. По умолчанию у каждого угла `[0, 0]`.
-   * @param materialIndex - Индекс слота материала. По умолчанию `0`.
+   * Последняя вершина автоматически соединяется с первой.
+   * Повторять первую вершину в конце массива не требуется.
    *
-   * @returns Грань с замкнутым контуром и зарегистрированными рёбрами.
+   * Отсутствующие рёбра создаются автоматически.
+   * Существующие рёбра повторно используются.
    *
-   * @throws {@link Error}, если вершин недостаточно, вершина повторяется или принадлежит другому мешу.
-   * @throws {@link Error}, если индекс материала не является неотрицательным безопасным целым.
-   * @throws {@link Error}, если количество `UV` отличается от количества вершин или пара `UV` не содержит ровно два конечных числа.
+   * Для каждой вершины создаётся отдельный {@link BMLoop},
+   * который подключается к контуру грани и radial cycle
+   * соответствующего ребра.
+   *
+   * Входные вершины, UV и индекс материала проверяются
+   * до создания элементов грани.
+   *
+   * Геометрическая плоскостность, самопересечение контура
+   * и наличие совпадающих по координатам вершин
+   * данным методом не проверяются.
+   *
+   * @param vertices - Как минимум три разные вершины
+   * текущей топологии в порядке обхода контура.
+   *
+   * @param uvs - Текстурные координаты для каждого угла
+   * в том же порядке, что и переданные вершины.
+   *
+   * @param materialIndex - Индекс слота материала.
+   * По умолчанию используется `0`.
+   *
+   * @returns Зарегистрированная полигональная грань.
+   *
+   * @throws {@link Error}, если вершин недостаточно,
+   * вершина повторяется или принадлежит другой топологии.
+   *
+   * @throws {@link Error} при некорректном индексе материала.
+   *
+   * @throws {@link Error} при несовпадении количества UV
+   * с количеством вершин или некорректных координатах UV.
+   *
+   * @example Создание четырёхугольника с UV
+   * ```ts
+   * const face = mesh.addFace(
+   *   [a, b, c, d],
+   *   [
+   *     [0, 0],
+   *     [1, 0],
+   *     [1, 1],
+   *     [0, 1],
+   *   ],
+   *   1,
+   * );
+   * ```
+   *
+   * @see {@link BMFace.loops}
+   * @see {@link BMLoop.uv}
+   * @see {@link BMesh.removeFace}
    */
-  public addFace(vertices: readonly BMVert[], uvs?: readonly BMUV[], materialIndex = 0): BMFace {
-    // В контуре должно быть минимум три разных объекта BMVert
+  public addFace(
+    vertices: readonly BMVert[],
+    uvs?: readonly Readonly<BMUV>[],
+    materialIndex = 0,
+  ): BMFace {
+    // Создаём снимок массива до изменения хранилища.
     //
-    // Повтор первой вершины в конце тоже считается повтором:
-    // вместо [a, b, c, a] нужно передавать [a, b, c]
+    // Array.from материализует пропущенные элементы,
+    // которые могли бы быть проигнорированы через forEach.
+    vertices = Array.from(vertices);
+
+    // Контур должен содержать минимум три разных экземпляра.
+    // Повтор первой вершины в конце также считается повтором.
     if (vertices.length < 3 || new Set(vertices).size !== vertices.length)
       throw new Error('A face must contain at least three distinct vertices.');
 
-    // Проверяем весь вход до создания рёбер и углов,
-    // чтобы неверные параметры не оставили частично созданную грань
-    vertices.forEach((vertex) => this._requireVertex(vertex));
+    // Проверяем весь контур до создания первого ребра.
+    // Ошибка в последней вершине не должна оставлять
+    // частично построенную грань.
+    for (const vertex of vertices) {
+      this.#requireVertex(vertex);
+    }
 
     if (!Number.isSafeInteger(materialIndex) || materialIndex < 0)
       throw new Error('Material index must be a non-negative safe integer.');
 
     if (uvs !== undefined) {
+      // Копируем внешний массив и каждый вложенный кортеж.
+      uvs = Array.from(uvs, (uv) => Array.from(uv) as BMUV);
+
+      // Каждый угол должен получить собственную пару UV.
       if (uvs.length !== vertices.length) throw new Error('UV count must match vertex count.');
 
       for (const uv of uvs) {
@@ -248,421 +421,467 @@ export class BMesh {
       }
     }
 
-    // Пока это только объект грани без подключённого контура
-    const face = new BMFace(this._nextId++, materialIndex);
+    // Все входные данные проверены.
+    // Создаём грань с пока ещё отсутствующим контуром.
+    const face = new BMFace(this.#nextId++, materialIndex);
 
-    // Создаём по одному углу на каждую вершину контура
+    // Создаём по одному углу для каждой вершины.
     const loops = vertices.map((vertex, index) => {
-      // Замыкание контура грани из вершин
-      // Для последней вершины следующей становится первая
+      // Остаток от деления обеспечивает переход
+      // от последней вершины обратно к первой.
       const nextVertex = vertices[(index + 1) % vertices.length]!;
 
-      // Находим или создаём ребро между соседними вершинами
+      // Получаем существующее ребро либо создаём новое.
       const edge = this.addEdge(vertex, nextVertex);
 
-      return new BMLoop(this._nextId++, vertex, edge, face, uvs?.[index] ?? [0, 0]);
+      return new BMLoop(this.#nextId++, vertex, edge, face, uvs?.[index] ?? [0, 0]);
     });
 
-    // Теперь все углы существуют и их можно соединить
+    // После создания всех углов можно соединить их
+    // в замкнутое двусвязное кольцо.
     loops.forEach((loop, index) => {
-      // Следующий угол в этой же грани
-      loop.next = loops[(index + 1) % loops.length]!;
+      // Следующий угол контура.
+      links(loop).next = loops[(index + 1) % loops.length]!;
 
-      // Предыдущий угол
-      loop.prev = loops[(index + loops.length - 1) % loops.length]!;
+      // Предыдущий угол контура.
+      // При index === 0 переходим к последнему углу.
+      links(loop).prev = loops[(index + loops.length - 1) % loops.length]!;
 
-      // Подключаем угол к списку использований его ребра
-      //
-      // Если ребро уже принадлежит соседней грани, у него появится ещё один BMLoop в radial cycle
-      this._appendRadialLoop(loop.edge, loop);
+      // Регистрируем использование ребра текущей гранью.
+      this.#appendRadialLoop(loop.edge, loop);
     });
 
-    // Сохраняем точку входа в готовый контур
-    face.loop = loops[0]!;
+    // Сохраняем начальный угол построенного контура.
+    links(face).loop = loops[0]!;
 
-    this._faces.set(face.id, face);
+    // Регистрируем грань после завершения построения связей.
+    this.#faces.set(face.id, face);
 
     return face;
   }
 
   /**
-   * Удаляет грань и отсоединяет её углы от радиальных колец рёбер.
+   * Удаляет полигональную грань из топологии.
    *
    * @remarks
-   * Рёбра и вершины остаются зарегистрированными.
-   * Общее ребро сохраняет использования соседними гранями.
-   * У ребра, потерявшего последний угол, {@link BMEdge.loop} становится равным `null`.
-   * У удалённой грани {@link BMFace.loop} также сбрасывается в `null`.
+   * Каждый угол удаляемой грани отсоединяется
+   * от radial cycle соответствующего ребра.
    *
-   * @param face - Зарегистрированная грань этого меша.
+   * Вершины и рёбра остаются зарегистрированными.
+   * Общие рёбра сохраняют использования соседними гранями.
    *
-   * @throws {@link Error}, если грань чужая, уже удалена или обход её контура
-   * повторно встретил угол до возврата к начальному.
+   * Если ребро потеряло последнее использование,
+   * его свойство {@link BMEdge.loop|loop} становится `null`.
+   *
+   * У удалённой грани также очищается точка входа
+   * {@link BMFace.loop|loop}.
+   *
+   * Время выполнения составляет O(k), где `k` —
+   * количество углов удаляемой грани.
+   *
+   * @param face - Зарегистрированная грань текущей топологии.
+   *
+   * @throws {@link Error}, если грань принадлежит другому мешу,
+   * уже удалена или её контур некорректно замкнут.
+   *
+   * @example
+   * ```ts
+   * mesh.removeFace(face);
+   *
+   * console.log(mesh.getFace(face.id)); // undefined
+   * console.log(face.loop); // null
+   * ```
+   *
+   * @see {@link BMesh.addFace}
+   * @see {@link BMEdge.loops}
    */
-  removeFace(face: BMFace): void {
-    // Проверка принадлежности грани этой топологии
-    // Если грань не была найдена, то она либо уже удалена, либо не принадлежит этой топологии
-    this._assert(this._faces.get(face.id) === face, 'Foreign/deleted face.');
+  public removeFace(face: BMFace): void {
+    // Проверка принадлежности грани текущей топологии.
+    //
+    // Если грань отсутствует в хранилище или найденный
+    // экземпляр отличается, она уже удалена либо принадлежит
+    // другому экземпляру BMesh.
+    this.#assert(this.#faces.get(face.id) === face, 'Foreign/deleted face.');
 
-    // Отсоединение грани от каждого ребра её контура
-    // Каждый loop представляет одно использование ребра этой гранью
-    for (const l of face.loops) this._removeRadialLoop(l);
+    // Отсоединяем каждый угол удаляемой грани
+    // от radial cycle соответствующего ребра.
+    //
+    // Использования этих рёбер другими гранями сохраняются.
+    for (const loop of face.loops) this.#removeRadialLoop(loop);
 
-    // После отсоединения всех углов очищаем точку входа в контур грани
-    face.loop = null;
+    // После отсоединения всех углов очищаем
+    // точку входа в контур удалённой грани.
+    links(face).loop = null;
 
-    // Удаление грани из текущего набора в этой топологии
-    this._faces.delete(face.id);
+    // Исключаем грань из зарегистрированных элементов.
+    this.#faces.delete(face.id);
   }
 
-  /** Собирает уникальные вершины для общего преобразования выделения. */
-  selectedVertices(elements: Iterable<BMElement>): BMVert[] {
+  /**
+   * Возвращает уникальные вершины переданных элементов.
+   *
+   * @remarks
+   * Делегирует выполнение методу {@link BMesh.collectVertices}.
+   * Сохранён для совместимости с предыдущей реализацией API.
+   *
+   * @param elements - Исходные геометрические элементы.
+   *
+   * @returns Массив уникальных вершин.
+   *
+   * @see {@link BMesh.collectVertices}
+   */
+  public selectedVertices(elements: Iterable<BMElement>): BMVert[] {
+    return this.collectVertices(elements);
+  }
+
+  /**
+   * Собирает уникальные вершины геометрических элементов.
+   *
+   * @remarks
+   * Для каждого вида элемента используется соответствующий
+   * способ получения геометрических вершин.
+   *
+   * - {@link BMVert} добавляется непосредственно.
+   * - {@link BMEdge} предоставляет оба конца.
+   * - {@link BMFace} предоставляет вершины своего контура.
+   *
+   * Повторные ссылки исключаются по идентичности экземпляров.
+   * Порядок результата соответствует первому появлению
+   * каждой вершины при обходе входной последовательности.
+   *
+   * Метод принимает любую итерируемую коллекцию,
+   * включая массивы, множества и генераторы.
+   *
+   * @param elements - Геометрические элементы текущего меша.
+   *
+   * @returns Новый массив уникальных вершин.
+   *
+   * @throws {@link Error}, если переданный элемент отсутствует
+   * в текущей топологии или принадлежит другому мешу.
+   *
+   * @example Получение вершин двух смежных граней
+   * ```ts
+   * const vertices = mesh.collectVertices([
+   *   firstFace,
+   *   secondFace,
+   * ]);
+   * ```
+   *
+   * @see {@link BMElement}
+   * @see {@link BMElementKind}
+   */
+  public collectVertices(elements: Iterable<BMElement>): BMVert[] {
+    // Set исключает повторное добавление общих вершин.
     const result = new Set<BMVert>();
 
     for (const element of elements) {
       if (element.kind === BMElementKind.Vertex) {
-        // Проверка принадлежности вершины текущей топологии
-        this._requireVertex(element);
+        // Вершина уже является искомым элементом.
+        this.#requireVertex(element);
+
         result.add(element);
       } else if (element.kind === BMElementKind.Edge) {
-        // Проверка принадлежности ребра текущей топологии
-        if (this._edges.get(element.id) !== element) throw new Error('Foreign/deleted edge');
+        // Проверяем принадлежность ребра перед
+        // использованием его концевых вершин.
+        this.#assert(this.#edges.get(element.id) === element, 'Foreign/deleted edge.');
 
-        // Добавление обоих концов ребра в результирующий массив
         result.add(element.a);
         result.add(element.b);
       } else {
-        // Проверка принадлежности грани текущей топологии
-        this._assert(this._faces.get(element.id) === element, 'Foreign/deleted face.');
+        // Проверяем принадлежность грани текущей топологии.
+        this.#assert(this.#faces.get(element.id) === element, 'Foreign/deleted face.');
 
-        // Добавление всех вершин грани в результирующий массив
-        element.vertices.forEach((v) => result.add(v));
+        // Добавляем все вершины контура грани.
+        element.vertices.forEach((vertex) => {
+          result.add(vertex);
+        });
       }
     }
+
     return [...result];
   }
 
   /**
-   * Проверяет согласованность зарегистрированных элементов и их связей.
+   * Проверяет согласованность топологии.
    *
    * @remarks
-   * Для каждой вершины ожидаемые рёбра определяются по концам всех
-   * зарегистрированных рёбер. Для каждого ребра ожидаемые углы собираются
-   * из контуров граней. Эти множества сравниваются с фактическими кольцами
-   * {@link BMVert.edges} и {@link BMEdge.loops}.
+   * Выполняет последовательную проверку зарегистрированных
+   * элементов и взаимосвязей между ними.
    *
-   * Проверяются также индекс рёбер по концам, взаимность прямых и обратных
-   * ссылок, принадлежность углов граням, соответствие ребра соседним вершинам
-   * контура, координаты, UV и индексы материалов. Полный обход предназначен
-   * для тестов и отладки операций. Геометрические пересечения, плоскостность
-   * и совпадения координат разных вершин находятся за пределами проверки.
+   * Проверяются:
+   *
+   * - корректность координат вершин
+   * - принадлежность концов рёбер текущей топологии
+   * - соответствие дополнительного индекса рёбер
+   * - минимальное количество и уникальность вершин грани
+   * - корректность индексов материалов и UV
+   * - соответствие рёбер последовательным вершинам контура
+   * - состав disk cycles и radial cycles
+   * - взаимность прямых и обратных ссылок
+   *
+   * Ожидаемые связи восстанавливаются независимо
+   * от фактической структуры кольцевых списков.
+   *
+   * Проверка не охватывает самопересечения полигонов,
+   * плоскостность граней, совпадение координат разных
+   * вершин и пространственные пересечения поверхностей.
+   *
+   * Полный обход предназначен преимущественно для диагностики
+   * состояния топологии и проверки результатов операций.
    *
    * @throws {@link Error} при первом обнаруженном нарушении.
+   * Сообщение содержит имя правила и описание ошибки.
+   *
+   * @example
+   * ```ts
+   * try {
+   *   mesh.validate();
+   * } catch (error) {
+   *   console.error(error);
+   * }
+   * ```
    */
   public validate(): void {
-    // Сначала независимо собираем ожидаемый состав связей.
-    //
-    // Для вершины он определяется концами всех рёбер.
-    // Для ребра — углами всех граней.
-    //
-    // Затем сравним ожидаемые связи с тем,
-    // что действительно доступно через кольцевые списки.
-    const expectedEdges = new Map<BMVert, Set<BMEdge>>();
-    const expectedLoops = new Map<BMEdge, Set<BMLoop>>();
+    // Передаём правилам представление текущих хранилищ.
+    // Копирование всех коллекций для проверки не требуется.
+    validateTopology({
+      vertices: this.#vertices,
+      edges: this.#edges,
+      faces: this.#faces,
+      edgesByVertices: this.#edgesByVertices,
 
-    for (const vertex of this._vertices.values()) {
-      this._assert(
-        vertex.position.length === 3 && vertex.position.every(Number.isFinite),
-        'Invalid vertex position.',
-      );
+      // Сохраняем единый способ проверки принадлежности
+      // вершины и формирования ключа ребра.
+      requireVertex: (vertex) => this.#requireVertex(vertex),
 
-      expectedEdges.set(vertex, new Set());
-    }
-
-    // Проверяем рёбра и собираем ожидаемые связи вершин
-    for (const edge of this._edges.values()) {
-      this._requireVertex(edge.a);
-      this._requireVertex(edge.b);
-
-      this._assert(edge.a !== edge.b, 'An edge connects a vertex to itself.');
-
-      this._assert(
-        this._edgesByVertices.get(this._getEdgeKey(edge.a, edge.b)) === edge,
-        'Edge lookup does not match endpoints.',
-      );
-
-      // Эти записи существуют: обе вершины уже проверены
-      // и были добавлены в expectedEdges первым циклом.
-      expectedEdges.get(edge.a)!.add(edge);
-      expectedEdges.get(edge.b)!.add(edge);
-
-      expectedLoops.set(edge, new Set());
-    }
-
-    this._assert(this._edgesByVertices.size === this._edges.size, 'Edge lookup size mismatch.');
-
-    // Проверяем контуры граней и собираем ожидаемые radial-связи.
-    for (const face of this._faces.values()) {
-      const loops = face.loops;
-
-      this._assert(loops.length >= 3, 'A face has fewer than three corners.');
-
-      this._assert(
-        new Set(loops.map((loop) => loop.vert)).size === loops.length,
-        'A face repeats a vertex.',
-      );
-
-      this._assert(
-        Number.isSafeInteger(face.materialIndex) && face.materialIndex >= 0,
-        'Invalid material index.',
-      );
-
-      for (const loop of loops) {
-        this._requireVertex(loop.vert);
-
-        this._assert(
-          this._edges.get(loop.edge.id) === loop.edge,
-          'A loop references a foreign edge.',
-        );
-
-        this._assert(loop.face === face, 'A loop references the wrong face.');
-
-        // Если из текущего угла перейти вперёд и затем назад, мы должны получить тот же объект
-        this._assert(
-          loop.next.prev === loop && loop.prev.next === loop,
-          'Face cycle links are not reciprocal.',
-        );
-
-        const { a, b } = loop.edge;
-        const start = loop.vert;
-        const end = loop.next.vert;
-
-        // Ребро обязано соединять текущую вершину контура со следующей
-        this._assert(
-          (a === start && b === end) || (b === start && a === end),
-          'A loop edge does not connect its contour vertices.',
-        );
-
-        this._assert(loop.uv.length === 2 && loop.uv.every(Number.isFinite), 'Invalid corner UV.');
-
-        expectedLoops.get(loop.edge)!.add(loop);
-      }
-    }
-
-    // Сравниваем фактические disk cycles с ожидаемыми
-    for (const vertex of this._vertices.values()) {
-      const actual = vertex.edges;
-      const expected = expectedEdges.get(vertex)!;
-
-      // В кольце не должно быть пропущенных или посторонних рёбер
-      this._assert(
-        actual.length === expected.size && actual.every((edge) => expected.has(edge)),
-        'Disk cycle does not match incident edges.',
-      );
-
-      for (const edge of actual) {
-        const link = edge.disk(vertex);
-
-        this._assert(
-          link.next.disk(vertex).prev === edge && link.prev.disk(vertex).next === edge,
-          'Disk cycle links are not reciprocal.',
-        );
-      }
-    }
-
-    // Сравниваем фактические radial cycles с ожидаемыми.
-    for (const edge of this._edges.values()) {
-      const actual = edge.loops;
-      const expected = expectedLoops.get(edge)!;
-
-      this._assert(
-        actual.length === expected.size && actual.every((loop) => expected.has(loop)),
-        'Radial cycle does not match face corners.',
-      );
-
-      for (const loop of actual) {
-        this._assert(loop.edge === edge, 'A radial loop references the wrong edge.');
-
-        this._assert(
-          loop.radialNext.radialPrev === loop && loop.radialPrev.radialNext === loop,
-          'Radial cycle links are not reciprocal.',
-        );
-      }
-    }
+      getEdgeKey: (a, b) => this.#getEdgeKey(a, b),
+    });
   }
 
   /**
-   * Формирует одинаковый ключ для пар (a, b) и (b, a).
+   * Формирует симметричный ключ ребра по его концам.
    *
-   * Используются `ID` вершин, а не их координаты.
-   * Разные вершины с одинаковыми координатами остаются разными.
+   * @remarks
+   * Идентификатор меньшей вершины всегда располагается первым.
+   * Пары (a, b) и (b, a) формируют одинаковый ключ.
+   *
+   * Используются идентификаторы вершин, поэтому совпадение
+   * пространственных координат не объединяет разные элементы.
+   *
+   * @param a - Первый конец ребра.
+   * @param b - Второй конец ребра.
+   *
+   * @returns Ключ дополнительного индекса рёбер.
    */
-  private _getEdgeKey(a: BMVert, b: BMVert): string {
+  #getEdgeKey(a: BMVert, b: BMVert): string {
     return a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
   }
 
   /**
-   * Проверяет принадлежность вершины этой топологии.
+   * Проверяет принадлежность вершины текущему экземпляру BMesh.
    *
-   * Одной проверки `ID` недостаточно:
-   * в другом `BMesh` может существовать вершина с таким же `ID`.
+   * @remarks
+   * Проверяется одновременно наличие записи по ID
+   * и ссылочная идентичность найденного экземпляра.
    *
-   * Поэтому сравниваем и `ID`, и сам объект по ссылке.
+   * В другом экземпляре BMesh может существовать
+   * вершина с таким же идентификатором.
+   *
+   * @param vertex - Проверяемая вершина.
+   *
+   * @throws {@link Error}, если вершина отсутствует
+   * или принадлежит другой топологии.
    */
-  private _requireVertex(vertex: BMVert): void {
-    if (this._vertices.get(vertex.id) !== vertex)
+  #requireVertex(vertex: BMVert): void {
+    if (!vertex || this.#vertices.get(vertex.id) !== vertex)
       throw new Error('The vertex does not belong to this BMesh.');
   }
 
   /**
-   * Вставляет новое ребро в disk cycle одной вершины.
+   * Подключает ребро к кольцу инцидентных рёбер вершины.
    *
-   * Вызывается отдельно для каждого конца ребра.
+   * @remarks
+   * Каждое ребро участвует в двух независимых disk cycles.
+   * Переданная вершина определяет изменяемую структуру связей.
    *
-   * Предусловие:
-   * ребро ещё не подключено к disk cycle этой вершины.
+   * Если вершина изолирована, создаётся кольцо из одного ребра.
+   *
+   * В существующее кольцо ребро вставляется между последним
+   * и первым элементами без изменения точки входа.
+   *
+   * Операция выполняется за O(1).
+   *
+   * @param vertex - Вершина, в кольцо которой добавляется ребро.
+   * @param edge - Подключаемое ребро.
    */
-  private _appendDiskEdge(vertex: BMVert, edge: BMEdge): void {
-    // Получаем связи именно для рассматриваемого конца ребра
-    const link = edge.disk(vertex);
+  #appendDiskEdge(vertex: BMVert, edge: BMEdge): void {
+    // Выбираем изменяемые связи для конкретного конца ребра.
+    const link = links(edge.disk(vertex));
+
+    // Получаем текущую точку входа в disk cycle.
     const first = vertex.edge;
 
-    // У вершины пока нет рёбер.
-    // Создаём кольцо из одного элемента.
     if (first === null) {
+      // Подключаемое ребро становится единственным
+      // элементом двусвязного кольца.
       link.next = edge;
       link.prev = edge;
 
-      // Теперь через vertex.edge можно войти в это кольцо.
-      vertex.edge = edge;
+      links(vertex).edge = edge;
 
       return;
     }
 
-    // В двусвязном кольце предыдущий элемент первого —
-    // это последний элемент текущего обхода.
+    // В кольцевом списке предыдущим элементом
+    // относительно первого является последний.
     const last = first.disk(vertex).prev;
 
-    // Вставляем новое ребро между last и first
-    //
-    // Для этого нужны четыре согласованные ссылки:
-    // 1. новое ребро знает предыдущий элемент;
-    // 2. новое ребро знает следующий элемент;
-    // 3. предыдущий элемент указывает вперёд на новое ребро;
-    // 4. следующий элемент указывает назад на новое ребро.
+    // Устанавливаем соседей нового ребра.
     link.prev = last;
     link.next = first;
 
-    last.disk(vertex).next = edge;
-    first.disk(vertex).prev = edge;
-
-    // vertex.edge менять не нужно:
-    // прежняя точка входа всё ещё ведёт в полное кольцо.
+    // Обновляем ссылки существующих элементов кольца.
+    links(last.disk(vertex)).next = edge;
+    links(first.disk(vertex)).prev = edge;
   }
 
   /**
-   * Вставляет угол в radial cycle его ребра.
+   * Подключает угол грани к radial cycle ребра.
    *
-   * Это означает, что ещё одна грань использует данное ребро.
+   * @remarks
+   * Каждое использование ребра в контуре грани
+   * представлено отдельным экземпляром BMLoop.
    *
-   * Предусловия:
-   * - loop.edge === edge;
-   * - loop ещё не подключён к radial cycle.
+   * Если ребро ранее не использовалось, угол становится
+   * единственным элементом radial cycle.
+   *
+   * При наличии существующего кольца угол вставляется
+   * между последним и первым элементами.
+   *
+   * Операция выполняется за O(1).
+   *
+   * @param edge - Ребро, используемое углом.
+   * @param loop - Подключаемый угол грани.
    */
-  private _appendRadialLoop(edge: BMEdge, loop: BMLoop): void {
+  #appendRadialLoop(edge: BMEdge, loop: BMLoop): void {
     const first = edge.loop;
 
-    // Ребро ещё не использовалось ни одной гранью.
-    // Создаём одноэлементный radial cycle.
     if (first === null) {
-      loop.radialNext = loop;
-      loop.radialPrev = loop;
-
-      edge.loop = loop;
+      // Ребро впервые используется в контуре грани.
+      links(loop).radialNext = loop;
+      links(loop).radialPrev = loop;
+      links(edge).loop = loop;
 
       return;
     }
 
-    // Вставляем угол перед первым элементом кольца.
-    // Алгоритм аналогичен вставке ребра в disk cycle,
-    // только используются radial-ссылки.
+    // Получаем последнее использование ребра.
     const last = first.radialPrev;
 
-    loop.radialPrev = last;
-    loop.radialNext = first;
+    // Подключаем новый угол к существующим соседям.
+    links(loop).radialPrev = last;
+    links(loop).radialNext = first;
 
-    last.radialNext = loop;
-    first.radialPrev = loop;
+    // Замыкаем кольцо с учётом нового элемента.
+    links(last).radialNext = loop;
+    links(first).radialPrev = loop;
   }
 
   /**
-   * Отсоединяет ребро `e` от кольца рёбер вокруг вершины `v` (disk cycle).
+   * Отсоединяет ребро от disk cycle одной вершины.
    *
-   * У ребра две конечные вершины, и для каждой оно хранит отдельную пару
-   * ссылок `next` и `prev`. Поэтому у самого ребра и у обоих его соседей
-   * ссылки читаются через `disk(v)`. Кольцо второй вершины сохраняется.
+   * @remarks
+   * Операция изменяет связи только относительно
+   * переданной вершины.
    *
-   * Предусловие: `e` входит в кольцо вершины `v`, и связи кольца корректны.
+   * Второй конец ребра сохраняет собственную структуру
+   * disk-связей до отдельного отсоединения.
    *
-   * @param v - Вершина, вокруг которой меняется кольцо.
-   * @param e - Ребро, которое нужно отсоединить от этого кольца.
+   * Если удаляемое ребро являлось точкой входа,
+   * она переносится на следующий элемент кольца.
+   *
+   * При удалении последнего ребра вершина становится
+   * изолированной.
+   *
+   * Операция выполняется за O(1).
+   *
+   * @param v - Вершина, кольцо которой изменяется.
+   * @param e - Отсоединяемое ребро.
    */
-  private _removeDiskEdge(v: BMVert, e: BMEdge): void {
-    const d = e.disk(v);
+  #removeDiskEdge(v: BMVert, e: BMEdge): void {
+    const d = links(e.disk(v));
 
     if (d.next === e) {
-      // В кольце из одного ребра следующий элемент — оно само
-      // После отсоединения у вершины больше нет точки входа в кольцо
-      v.edge = null;
+      // Кольцо состояло из одного ребра.
+      // После отсоединения точка входа отсутствует.
+      links(v).edge = null;
     } else {
-      // Соседи обходят ребро (e) в обоих направлениях
-      d.prev.disk(v).next = d.next;
-      d.next.disk(v).prev = d.prev;
+      // Соединяем соседей в обход удаляемого ребра.
+      links(d.prev.disk(v)).next = d.next;
+      links(d.next.disk(v)).prev = d.prev;
 
-      // Если обход от вершины начинался с ребра (e), переносим вход на его соседа
-      if (v.edge === e) v.edge = d.next;
+      // Сохраняем доступ к оставшейся части кольца.
+      if (v.edge === e) links(v).edge = d.next;
     }
 
-    // Замыкаем обе ссылки отсоединённого ребра на него самого,
-    // чтобы через них больше нельзя было попасть в прежнее кольцо.
+    // Возвращаем отсоединённую структуру связей
+    // в состояние одноэлементного кольца.
     d.next = d.prev = e;
   }
 
   /**
-   * Отсоединяет угол `l` от кольца использований его ребра гранями (radial cycle).
+   * Отсоединяет угол грани от radial cycle его ребра.
    *
-   * Каждый `BMLoop` в этом кольце описывает одно использование ребра `l.edge`в контуре грани.
-   * Метод меняет только `radialNext`, `radialPrev` и,
-   * при необходимости, точку входа `e.loop`. Связи `next` и `prev`,
-   * по которым обходится контур самой грани, сохраняются.
+   * @remarks
+   * Используется при удалении грани и перестройке
+   * топологических связей.
    *
-   * Предусловие: `l` входит в радиальное кольцо своего ребра,
-   * и связи кольца корректны.
+   * Остальные использования ребра сохраняются.
    *
-   * @param l - Угол грани, который нужно отсоединить от радиального кольца.
+   * Если отсоединяемый угол являлся единственным
+   * использованием ребра, ребро становится свободным.
+   *
+   * Связи контура грани `next` и `prev` данной операцией
+   * не изменяются.
+   *
+   * Операция выполняется за O(1).
+   *
+   * @param loop - Отсоединяемый угол грани.
    */
-  private _removeRadialLoop(l: BMLoop): void {
-    const e = l.edge;
+  #removeRadialLoop(loop: BMLoop): void {
+    const edge = loop.edge;
 
-    if (l.radialNext === l) {
-      // Это было единственное использование ребра в радиальном кольце
-      // Само ребро остаётся в топологии, но его радиальное кольцо теперь пусто
-      e.loop = null;
+    if (loop.radialNext === loop) {
+      // Удаляется последнее использование ребра.
+      links(edge).loop = null;
     } else {
-      // Соединяем предыдущее и следующее использования ребра напрямую
-      l.radialPrev.radialNext = l.radialNext;
-      l.radialNext.radialPrev = l.radialPrev;
+      // Соединяем соседние использования ребра
+      // в обход отсоединяемого угла.
+      links(loop.radialPrev).radialNext = loop.radialNext;
 
-      // Обход от ребра должен начинаться с угла, который остался в кольце
-      if (e.loop === l) e.loop = l.radialNext;
+      links(loop.radialNext).radialPrev = loop.radialPrev;
+
+      // Если удаляется точка входа, переносим её
+      // на следующий угол оставшегося кольца.
+      if (edge.loop === loop) {
+        links(edge).loop = loop.radialNext;
+      }
     }
 
-    // Убираем ссылки отсоединённого угла на прежних радиальных соседей
-    l.radialNext = l.radialPrev = l;
+    // Отсоединенный угол больше не должен удерживать
+    // radial-ссылки на соседние использования ребра.
+    links(loop).radialNext = links(loop).radialPrev = loop;
   }
 
-  /** Выбрасывает ошибку при нарушении проверяемого условия */
-  private _assert(condition: boolean, message: string): void {
+  /**
+   * Проверяет выполнение внутреннего инварианта топологии.
+   *
+   * @param condition - Проверяемое условие.
+   * @param message - Описание нарушения.
+   *
+   * @throws {@link Error}, если условие не выполняется.
+   */
+  #assert(condition: boolean, message: string): void {
     if (!condition) throw new Error(`Invalid BMesh: ${message}`);
   }
 }

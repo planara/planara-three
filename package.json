@@ -9,9 +9,16 @@
   "author": "a1unade",
   "license": "MIT",
   "type": "module",
-  "main": "dist/index.cjs.js",
-  "module": "dist/index.es.js",
-  "types": "dist/index.d.ts",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.es.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.es.js",
+      "require": "./dist/index.cjs"
+    }
+  },
   "files": [
     "dist"
   ],
@@ -19,11 +26,13 @@
     "planara",
     "3d",
     "threejs",
-    "extensions"
+    "extensions",
+    "bmesh",
+    "topology"
   ],
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
+    "build": "tsc --noEmit && vite build && api-extractor run --local && node scripts/public-types.mjs",
+    "prepack": "npm run build",
     "lint": "eslint src --ext .ts,.js",
     "lint:fix": "eslint src --ext .ts,.js --fix",
     "format": "prettier --write 'src/**/*.{ts,js,json}'"
@@ -34,6 +43,7 @@
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.1",
+    "@microsoft/api-extractor": "7.52.15",
     "@types/node": "^24.6.0",
     "@types/three": "^0.181.0",
     "@typescript-eslint/eslint-plugin": "^8.44.1",

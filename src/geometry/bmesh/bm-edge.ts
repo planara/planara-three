@@ -2,8 +2,11 @@
 import type { BMVert } from './bm-vert';
 import type { BMFace } from './bm-face';
 import type { BMLoop } from './bm-loop';
+
 // Helpers
 import { collectCycle } from './collect-cycle';
+import { bindLinks, diskLink } from './links';
+
 // Types
 import { BMElementKind, type BMDiskLink } from '@/types/bmesh';
 
@@ -11,48 +14,62 @@ import { BMElementKind, type BMDiskLink } from '@/types/bmesh';
  * Ребро между двумя геометрическими вершинами {@link BMVert}.
  *
  * @remarks
- * В структуре {@link BMesh} ребро является связующим элементом между вершинами и гранями
- * и одновременно участвует в нескольких топологических циклах:
+ * В структуре {@link BMesh} ребро связывает вершины
+ * с использующими его полигональными гранями.
  *
- * 1. **Концы ребра:** соединяет вершины {@link BMEdge.a|a} и {@link BMEdge.b|b}
- *    (порядок концов не фиксирует направление обхода в гранях).
- * 2. **Disk cycle вершины `a`:** связано с остальными рёбрами, инцидентными вершине
- *    {@link BMEdge.a|a} (доступ через {@link BMEdge.disk|disk(a)}).
- * 3. **Disk cycle вершины `b`:** связано с остальными рёбрами, инцидентными вершине
- *    {@link BMEdge.b|b} (доступ через {@link BMEdge.disk|disk(b)}).
- * 4. **Radial cycle граней:** через точку входа {@link BMEdge.loop|loop} связывает все
- *    использования этого ребра в смежных гранях ({@link BMEdge.loops|loops}, {@link BMEdge.faces|faces}).
+ * Одно ребро одновременно участвует в нескольких
+ * топологических циклах.
  *
- * @example Обход смежных граней и соседних рёбер вокруг вершины
+ * 1. **Disk cycle вершины `a`** — связывает ребро
+ *    с остальными рёбрами, инцидентными первому концу.
+ *
+ * 2. **Disk cycle вершины `b`** — связывает ребро
+ *    с остальными рёбрами, инцидентными второму концу.
+ *
+ * 3. **Radial cycle** — связывает все использования
+ *    этого ребра в контурах полигональных граней.
+ *
+ * Концы {@link BMEdge.a|a} и {@link BMEdge.b|b}
+ * определяют топологическую связь двух вершин.
+ *
+ * Направление использования ребра внутри конкретной грани
+ * определяется последовательностью углов {@link BMLoop}.
+ *
+ * Ребро может существовать без связанных граней
+ * или использоваться произвольным количеством граней.
+ *
+ * @example Обход смежных граней
  * ```ts
- * // Получаем все грани, делящие это ребро
  * for (const face of edge.faces) {
- *   console.log('Смежная грань:', face.id);
+ *   console.log(face.id);
  * }
- *
- * // Получаем следующее ребро вокруг вершины edge.a (по disk cycle)
- * const nextEdgeAroundA = edge.disk(edge.a).next;
  * ```
  *
- * @see {@link BMVert} — вершина меша
- * @see {@link BMLoop} — угол грани (узел radial cycle)
- * @see {@link BMFace} — полигональная грань
- * @see {@link BMesh.addEdge} — создание ребра в составе меша.
+ * @example Получение соседних рёбер
+ * ```ts
+ * const nextAroundA = edge.disk(edge.a).next;
+ * const nextAroundB = edge.disk(edge.b).next;
+ * ```
+ *
+ * @see {@link BMVert} — геометрическая вершина.
+ * @see {@link BMLoop} — использование ребра в грани.
+ * @see {@link BMFace} — полигональная грань.
+ * @see {@link BMesh.addEdge} — создание ребра в топологии.
  *
  * @public
  */
 export class BMEdge {
   /**
-   * Признак ребра при различении элементов {@link BMElement} по полю {@link BMEdge.kind|kind}.
+   * Признак ребра при различении элементов {@link BMElement}.
    *
-   * @readonly
+   * @see {@link BMElementKind.Edge}
    */
   public readonly kind: BMElementKind.Edge = BMElementKind.Edge;
 
   /**
-   * Идентификатор, назначенный ребру вызывающим кодом.
+   * Устойчивый идентификатор ребра внутри {@link BMesh}.
    *
-   * @readonly
+   * @see {@link BMesh.getEdge} — получение ребра по ID.
    */
   public readonly id: number;
 
@@ -60,76 +77,95 @@ export class BMEdge {
    * Первый конец ребра.
    *
    * @remarks
-   * Названия {@link BMEdge.a|a} и {@link BMEdge.b|b} не задают направление обхода,
-   * поэтому разные грани могут проходить по этому ребру в противоположных направлениях.
+   * Названия {@link BMEdge.a|a} и {@link BMEdge.b|b}
+   * не задают направление обхода ребра в контуре грани.
+   *
+   * Связи вокруг этой вершины доступны через
+   * {@link BMEdge.disk|disk(a)}.
+   *
+   * @see {@link BMEdge.b}
    */
-  public a: BMVert;
+  public readonly a: BMVert;
 
   /**
    * Второй конец ребра.
    *
    * @remarks
-   * Названия {@link BMEdge.a|a} и {@link BMEdge.b|b} не задают направление обхода,
-   * поэтому разные грани могут проходить по этому ребру в противоположных направлениях.
+   * Должен ссылаться на экземпляр вершины,
+   * отличный от {@link BMEdge.a|a}.
+   *
+   * Связи вокруг этой вершины доступны через
+   * {@link BMEdge.disk|disk(b)}.
+   *
+   * @see {@link BMEdge.a}
    */
-  public b: BMVert;
+  public readonly b: BMVert;
 
   /**
    * Одно из использований ребра в контуре грани.
    *
    * @remarks
-   * Это точка входа в radial cycle, через {@link BMLoop.radialNext|radialNext} можно получить остальные использования.
+   * Используется как точка входа в radial cycle.
    *
-   * `null` означает, что ребро не принадлежит ни одной грани.
+   * Через {@link BMLoop.radialNext|radialNext} доступны
+   * остальные использования этого же ребра.
    *
-   * @defaultValue null
+   * Значение `null` означает, что ребро не участвует
+   * ни в одном контуре полигональной грани.
+   *
+   * При подключении и удалении граней точка входа
+   * может изменяться.
+   *
+   * @defaultValue `null`
+   *
+   * @see {@link BMEdge.loops}
+   * @see {@link BMEdge.faces}
    */
-  public loop: BMLoop | null = null;
+  declare readonly loop: BMLoop | null;
 
   /**
-   * Соседние рёбра вокруг вершины {@link BMEdge.a|a}.
+   * Связи ребра в disk cycle вокруг вершины `a`.
    *
-   * @remarks
-   * Начальные ссылки на `this` образуют кольцо из одного ребра.
-   * При подключении к вершине {@link BMesh} вставит ребро
-   * в существующий disk cycle, если он уже есть.
+   * Начальные ссылки на текущее ребро образуют
+   * одноэлементное двусвязное кольцо.
    *
-   * @readonly
+   * При регистрации ребра в BMesh оно подключается
+   * к существующему кольцу вершины.
    */
-  private readonly _diskA: BMDiskLink = { next: this, prev: this };
+  readonly #diskA: BMDiskLink = diskLink(this);
 
   /**
-   * Соседние рёбра вокруг вершины {@link BMEdge.b|b}.
+   * Связи ребра в disk cycle вокруг вершины `b`.
    *
-   * @remarks
-   * Начальные ссылки на `this` образуют кольцо из одного ребра.
-   * При подключении к вершине {@link BMesh} вставит ребро
-   * в существующий disk cycle, если он уже есть.
-   *
-   * @readonly
+   * Содержит независимую пару ссылок, поскольку
+   * оба конца ребра имеют собственные кольца.
    */
-  private readonly _diskB: BMDiskLink = { next: this, prev: this };
+  readonly #diskB: BMDiskLink = diskLink(this);
 
   /**
-   * Создаёт новый экземпляр ребра между двумя разными вершинами.
+   * Создаёт ребро между двумя различными вершинами.
    *
    * @remarks
-   * Конструктор проверяет только **топологическую идентичность** вершин (`a === b`),
-   * запрещая создание ребра-петли (соединяющего вершину саму с собой).
+   * Проверяется топологическая идентичность вершин.
+   * Соединение вершины с самой собой запрещено.
    *
-   * Две разные вершины {@link BMVert} могут иметь одинаковые пространственные координаты —
-   * такое ребро будет геометрически вырожденным (нулевой длины), но топологически корректным
-   * и не вызовет ошибку при создании.
+   * Два разных экземпляра {@link BMVert} могут иметь
+   * одинаковые пространственные координаты.
    *
-   * **Примечание:** вызов конструктора напрямую лишь создаёт объект ребра, но не регистрирует
-   * его в структурах {@link BMesh} и не встраивает в disk cycles вершин. Для полноценного
-   * добавления ребра в меш используйте {@link BMesh.addEdge|addEdge()}.
+   * Такое ребро будет геометрически вырожденным,
+   * но допустимым с точки зрения проверки его концов.
    *
-   * @param id - Уникальный числовой идентификатор ребра внутри {@link BMesh}.
+   * Прямой вызов конструктора не регистрирует ребро
+   * в хранилище BMesh и не подключает его к вершинам.
+   *
+   * Для полноценного добавления ребра используйте
+   * {@link BMesh.addEdge|addEdge()}.
+   *
+   * @param id - Идентификатор ребра.
    * @param a - Первая концевая вершина.
-   * @param b - Вторая концевая вершина (не должна совпадать с `a`).
+   * @param b - Вторая концевая вершина.
    *
-   * @throws {@link Error}, если `a === b` (попытка соединить вершину саму с собой).
+   * @throws {@link Error}, если `a === b`.
    */
   public constructor(id: number, a: BMVert, b: BMVert) {
     if (a === b) throw new Error('An edge must connect two different vertices.');
@@ -137,75 +173,110 @@ export class BMEdge {
     this.id = id;
     this.a = a;
     this.b = b;
+
+    // Первоначально ребро не используется ни одной гранью.
+    bindLinks<BMEdge>(this, { loop: null });
   }
 
   /**
    * Возвращает disk-связи для указанного конца ребра.
    *
    * @remarks
-   * Одно ребро одновременно принадлежит двум disk cycles — вокруг вершины
-   * {@link BMEdge.a|a} и вокруг {@link BMEdge.b|b}. Параметр `vertex`
-   * определяет, для какого из двух циклов нужно получить узел связей.
+   * Параметр `vertex` определяет, для какого из двух
+   * независимых disk cycles требуется получить связи.
    *
-   * Метод возвращает **исходную** структуру {@link BMDiskLink},
-   * а не её копию — внутренние операции {@link BMesh} могут изменять её поля
-   * `next` и `prev` при перестройке топологии.
+   * Метод возвращает доступное для чтения представление
+   * {@link BMDiskLink}.
    *
-   * @param vertex - Одна из концевых вершин этого ребра ({@link BMEdge.a|a} или {@link BMEdge.b|b}).
-   * @returns Узел связей {@link BMDiskLink} в disk cycle вокруг переданной вершины.
-   * @throws {@link Error}, если переданная вершина не является концом этого ребра.
+   * Сохранённая ссылка продолжает отражать изменения
+   * `next` и `prev` при перестройке соответствующего кольца.
    *
-   * @example Получение следующего ребра вокруг каждой из вершин
+   * Получение связей выполняется за O(1).
+   *
+   * @param vertex - Одна из концевых вершин ребра.
+   *
+   * @returns Связи ребра вокруг указанной вершины.
+   *
+   * @throws {@link Error}, если вершина не является концом ребра.
+   *
+   * @example
    * ```ts
-   * // Следующее ребро вокруг вершины A
-   * const nextAroundA = edgeAB.disk(vertexA).next;
+   * const disk = edge.disk(vertex);
    *
-   * // Следующее ребро вокруг вершины B
-   * const nextAroundB = edgeAB.disk(vertexB).next;
+   * console.log(disk.next.id);
+   * console.log(disk.prev.id);
    * ```
    *
-   * @see {@link BMVert.edges} — все рёбра вокруг вершины в порядке обхода disk cycle.
+   * @see {@link BMVert.edges} — полный обход disk cycle.
    */
   public disk(vertex: BMVert): BMDiskLink {
-    if (vertex === this.a) return this._diskA;
-    if (vertex === this.b) return this._diskB;
+    if (vertex === this.a) return this.#diskA;
 
-    // Использовать disk cycle этого ребра вокруг посторонней
-    // вершины невозможно: ребро с ней не соединено
+    if (vertex === this.b) return this.#diskB;
+
+    // Ребро не входит в disk cycle посторонней вершины.
     throw new Error('The vertex does not belong to this edge.');
   }
 
   /**
-   * Углы граней, использующие это ребро, в порядке обхода radial cycle.
+   * Все использования ребра в контурах полигональных граней.
    *
    * @remarks
-   * Обход начинается с {@link BMEdge.loop} и продолжается по
-   * {@link BMLoop.radialNext}. Если у ребра нет граней, результат пуст.
+   * Выполняет полный обход radial cycle, начиная
+   * с {@link BMEdge.loop|loop}.
    *
-   * Каждое чтение создаёт новый массив ссылок на существующие углы.
-   * Для кольца из `k` углов обход занимает `O(k)` времени
-   * и требует `O(k)` дополнительной памяти.
+   * Количество углов позволяет определить количество
+   * использований ребра в топологии.
    *
-   * @throws {@link Error}, если обход повторно встретил угол до возврата
-   * в начальный угол кольца.
+   * - `0` — свободное ребро.
+   * - `1` — граничное ребро поверхности.
+   * - `2` — ребро, используемое двумя гранями.
+   * - `3` и более — ребро с несколькими смежными гранями.
    *
-   * @see {@link BMEdge.faces} — грани, которым принадлежат эти углы.
+   * Количество использований само по себе не проверяет
+   * согласованность ориентации соседних граней.
+   *
+   * Время обхода составляет O(k), где `k` —
+   * количество использований ребра.
+   *
+   * @returns Массив углов в порядке обхода radial cycle.
+   *
+   * @throws {@link Error} при некорректном замыкании кольца.
+   *
+   * @see {@link BMLoop.radialNext}
+   * @see {@link BMLoop.radialPrev}
    */
   public get loops(): readonly BMLoop[] {
     return collectCycle(this.loop, (loop) => loop.radialNext);
   }
 
   /**
-   * Грани, использующие это ребро, в порядке обхода radial cycle.
+   * Все полигональные грани, использующие это ребро.
    *
    * @remarks
-   * Для каждого угла из {@link BMEdge.loops} геттер берёт {@link BMLoop.face}.
-   * Угловая сортировка вокруг ребра не гарантируется.
-   * После перестройки топологии прочитай свойство повторно, чтобы получить
-   * актуальный состав граней.
+   * Извлекает ссылки на {@link BMFace} из каждого угла
+   * в {@link BMEdge.loops|loops}.
    *
-   * @throws {@link Error}, если при обходе radial cycle угол повторился до возврата
-   * в начальный угол кольца.
+   * Порядок граней соответствует обходу radial cycle
+   * и не гарантирует их геометрическую сортировку
+   * вокруг ребра.
+   *
+   * @returns Новый массив ссылок на смежные грани.
+   * Для свободного ребра возвращается пустой массив.
+   *
+   * @example Получение пары смежных граней
+   * ```ts
+   * const faces = edge.faces;
+   *
+   * if (faces.length === 2) {
+   *   const [first, second] = faces;
+   *
+   *   console.log(first, second);
+   * }
+   * ```
+   *
+   * @see {@link BMEdge.loops}
+   * @see {@link BMLoop.face}
    */
   public get faces(): readonly BMFace[] {
     return this.loops.map((loop) => loop.face);
